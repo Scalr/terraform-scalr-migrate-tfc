@@ -1157,6 +1157,16 @@ class ProviderConfigurationService:
             ConsoleOutput.error(f"Cannot migrate {label}: {message}")
             return {"name": name, "id": None, "status": STATUS_FAILED, "method": METHOD_REMOTE, "message": message}
 
+        if not self.tfc.ensure_credentials_set_applies(
+                self.args.tfc_organization,
+                self.args.credentials_set_name,
+                vehicle.tf_workspace
+        ):
+            message = (f"the TFC run cannot get the Scalr credentials from variable set "
+                       f"'{self.args.credentials_set_name}'")
+            ConsoleOutput.error(f"Cannot migrate {label}: {message}")
+            return {"name": name, "id": None, "status": STATUS_FAILED, "method": METHOD_REMOTE, "message": message}
+
         backend_config = f'''terraform {{
   cloud {{
     organization = "{self.args.tfc_organization}"

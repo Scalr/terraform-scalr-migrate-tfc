@@ -68,6 +68,20 @@ class APIClient:
         return self.make_request(url, method="PATCH", data=data)
 
 
+def normalize_working_directory(working_directory: Optional[str]) -> str:
+    """
+    TFC/E accepts a working directory written as an absolute path ("/terraform/dev"), but it is
+    relative to the repository root. Joined to a local path as it is, it points at the root of
+    the filesystem instead of into the downloaded configuration.
+    """
+    if not working_directory:
+        return ""
+    normalized = working_directory.strip().replace("\\", "/").lstrip("/")
+    while normalized.startswith("./"):
+        normalized = normalized[2:].lstrip("/")
+    return normalized.rstrip("/")
+
+
 class TFCClient(APIClient):
     def __init__(self, hostname: str, token: str):
         self.cached_version = None
@@ -78,6 +92,8 @@ class TFCClient(APIClient):
             self.cached_version = well_known.get("tfe.v2", "/api/v2/")
 
         super().__init__(hostname, token, self.cached_version)
+        # Name -> credentials variable set, or None when runs cannot use it. Checked once per run.
+        self.credentials_sets: Dict[str, Optional[Dict]] = {}
 
     def raise_http_error(self, e: urllib.error.HTTPError) -> None:
         raise errors.TFCAPIError(e)
@@ -259,9 +275,75 @@ class TFCClient(APIClient):
     def lock_workspace(self, workspace_id: str, reason: str) -> Dict:
         return self.post(f"workspaces/{workspace_id}/actions/lock", {"reason": reason})
 
+    def find_variable_set(self, organization: str, name: str) -> Optional[Dict]:
+        """The set with exactly this name: `q` also matches sets whose name only contains it."""
+        for var_set in self.get_all(f"organizations/{organization}/varsets", {"q": name}):
+            if var_set["attributes"]["name"] == name:
+                return var_set
+        return None
+
+    def get_credentials_set(self, organization: str, name: str) -> Optional[Dict]:
+        """The variable set TFC runs read the Scalr credentials from, or None if it is unusable."""
+        if name not in self.credentials_sets:
+            self.credentials_sets[name] = self._load_credentials_set(organization, name)
+        return self.credentials_sets[name]
+
+    def _load_credentials_set(self, organization: str, name: str) -> Optional[Dict]:
+        var_set = self.find_variable_set(organization, name)
+        if not var_set:
+            ConsoleOutput.warning(
+                f"TFC variable set '{name}' with the Scalr credentials does not exist, so TFC runs cannot reach "
+                f"Scalr. Run without --skip-backend-secrets to create it, or pass the name of the existing set "
+                f"with --credentials-set-name"
+            )
+            return None
+
+        keys = {variable["attributes"]["key"] for variable in
+                self.get_all(f"varsets/{var_set['id']}/relationships/vars")}
+        missing = {"SCALR_HOSTNAME", "SCALR_TOKEN"} - keys
+        if missing:
+            ConsoleOutput.warning(
+                f"TFC variable set '{name}' has no {', '.join(sorted(missing))}: TFC runs cannot reach Scalr"
+            )
+            return None
+
+        relationships = var_set.get("relationships") or {}
+        return {
+            "id": var_set["id"],
+            "global": bool(var_set["attributes"].get("global")),
+            "workspaces": {item["id"] for item in (relationships.get("workspaces") or {}).get("data") or []},
+            "projects": {item["id"] for item in (relationships.get("projects") or {}).get("data") or []},
+        }
+
+    def ensure_credentials_set_applies(self, organization: str, name: str, tf_workspace: Dict) -> bool:
+        """
+        Make sure a TFC run in this workspace gets the Scalr credentials: a set that is not global
+        is attached to the workspace, unless it already applies. False when the set is unusable.
+        """
+        var_set = self.get_credentials_set(organization, name)
+        if not var_set:
+            return False
+
+        project = ((tf_workspace.get("relationships") or {}).get("project") or {}).get("data") or {}
+        if (var_set["global"] or tf_workspace["id"] in var_set["workspaces"]
+                or project.get("id") in var_set["projects"]):
+            return True
+
+        ConsoleOutput.info(
+            f"TFC variable set '{name}' is not global: applying it to '{tf_workspace['attributes']['name']}' "
+            f"so that the run can reach Scalr"
+        )
+        self.post(f"varsets/{var_set['id']}/relationships/workspaces",
+                  {"data": [{"type": "workspaces", "id": tf_workspace["id"]}]})
+        var_set["workspaces"].add(tf_workspace["id"])
+        return True
+
     def create_variable_set(self, organization, name, variables_set: List[Dict]):
-        if self.get(f"organizations/{organization}/varsets", {"q": name})["data"]:
-            ConsoleOutput.info("Variable set already exists")
+        existing = self.find_variable_set(organization, name)
+        if existing:
+            scope = "global" if existing["attributes"].get("global") else \
+                "not global, it is applied to each workspace a migration run needs it in"
+            ConsoleOutput.info(f"Variable set '{name}' already exists ({scope})")
             return
 
         data = {
@@ -324,8 +406,9 @@ class TFCClient(APIClient):
             tar.extractall(path=extract_dir, filter='fully_trusted')
 
         # TFC returns null for workspaces that run from the repository root.
-        working_directory = tf_workspace['attributes'].get('working-directory') or ''
-        configuration_dir = os.path.join(extract_dir, working_directory)
+        working_directory = normalize_working_directory(tf_workspace['attributes'].get('working-directory'))
+        configuration_dir = os.path.join(extract_dir, *working_directory.split("/")) if working_directory \
+            else extract_dir
 
         if not os.path.isdir(configuration_dir):
             ConsoleOutput.warning(
@@ -489,6 +572,17 @@ class ScalrClient(APIClient):
         }
 
         return self.post(f"workspaces/{workspace_id}/provider-configuration-links", data)
+
+    def get_provider_config_links(self, workspace_id: str) -> List[Dict]:
+        links: List[Dict] = []
+        page = 1
+        while True:
+            response = self.get(f"workspaces/{workspace_id}/provider-configuration-links",
+                                {"page[size]": 100, "page[number]": page})
+            links.extend(response.get("data", []))
+            if not (response.get("meta") or {}).get("pagination", {}).get("next-page"):
+                return links
+            page += 1
 
     def get_provider_configurations(self, name: Optional[str] = None, page: int = 1) -> Dict:
         filters = {

@@ -27,7 +27,14 @@ This script will migrate the following objects from TFC to Scalr in bulk:
 
 At the end of the migration, the Scalr Terraform provider code will be generated, allowing you to continue managing Scalr objects with code. A Scalr management environment and workspace will be created for managing Scalr environments and workspaces.
 
-An auxiliary script, [`create-provider-configurations.sh`](#creating-provider-configurations), creates the Scalr provider configurations for the cloud accounts used by the TFC workspaces before the migration runs.
+## Migrating Provider Configurations and Workspaces Is a Two-Step Job
+
+`migrate.sh` does **not** create provider configurations. It only links the ones that already exist in Scalr: those recorded in the provider configuration map, or the one named by `--pc-name`. Workspaces that use cloud credentials are therefore migrated in two separate runs:
+
+1. **Provider configurations:** [`create-provider-configurations.sh`](#creating-provider-configurations) reads the cloud credentials of the TFC workspaces, creates one Scalr provider configuration per cloud account, and writes `provider-configurations.map.json` (which workspace uses which provider configuration). Check its output before going on: a workspace whose entry has no `provider_configuration` (for example `"status": "missing-parameters"`) gets nothing linked in step 2.
+2. **Workspaces:** `migrate.sh` reads that map (`provider-configurations.map.json` in the current directory, or `--pc-map FILE`) and links each workspace to its provider configuration, both the workspaces it creates and the ones that already exist in Scalr.
+
+Running only step 2 migrates the workspaces without provider configurations. If step 1 is rerun later (for example after fixing the parameters file), run step 2 again for the same workspaces to link what was added: existing links are kept. See [Recommended order](#recommended-order) for the commands.
 
 # Usage
 
@@ -37,7 +44,7 @@ An auxiliary script, [`create-provider-configurations.sh`](#creating-provider-co
 - Terraform Cloud/Enterprise credentials
 - Scalr credentials
 - [VCS provider configured in Scalr](https://docs.scalr.io/docs/vcs-providers) and `--vcs-name` set (only for workspaces that use VCS in TFC/E)
-- [Provider configuration in Scalr](https://docs.scalr.io/docs/provider-configurations) (if linking workspaces to provider configurations)
+- [Provider configurations in Scalr](https://docs.scalr.io/docs/provider-configurations) (if linking workspaces to provider configurations), created by `create-provider-configurations.sh` in [step 1](#migrating-provider-configurations-and-workspaces-is-a-two-step-job) or by hand
 
 ## Cross-Platform Compatibility
 
@@ -80,7 +87,7 @@ Authentication can be provided in three ways. When the same value is set in more
 
 Both `--flag value` and `--flag=value` formats are supported for all options (for example, `--tfc-token "your-token"` or `--tfc-token=your-token`).
 
-### Command line arguments:
+### Command Line Arguments:
 ```bash
 ./migrate.sh \
   --tfc-token "your-token" \
@@ -91,7 +98,7 @@ Both `--flag value` and `--flag=value` formats are supported for all options (fo
 
 Inline values passed this way are always used, even if tokens for the same hostnames exist in the credentials file.
 
-### Environment variables:
+### Environment Variables:
 ```bash
 export SCALR_HOSTNAME="account.scalr.io" # Replace `account` with the actual account name
 export SCALR_TOKEN="your-token"
@@ -100,7 +107,7 @@ export TFC_TOKEN="your-token"
 
 Environment variables are used when a value is not passed on the command line. They take precedence over the credentials file.
 
-### Terraform credentials file (`~/.terraform.d/credentials.tfrc.json`):
+### Terraform Credentials File (`~/.terraform.d/credentials.tfrc.json`):
 
 When tokens are not provided via the command line or environment variables, the migrator reads them from the locally cached credentials file (usually written by the `terraform login` command). The Scalr hostname must be known (via `--scalr-hostname` or `SCALR_HOSTNAME`) to look up the Scalr token.
 
@@ -167,11 +174,11 @@ terraform login account.scalr.io
 - `--skip-variables`: Comma-separated list of variable key patterns to skip, or `"*"` to skip all variable migration (including variable sets)
 - `--use-opentofu`: Use OpenTofu for workspaces with Terraform version >= 1.6.0 instead of downgrading to 1.5.7
 - `--opentofu-version`: OpenTofu version to use when `--use-opentofu` is set (must be >= 1.6.0; default: latest active OpenTofu version in Scalr)
-- `--credentials-set-name`: Name of the TFC variable set the migrator creates for backend/credential secrets during sensitive environment variable migration (default: `Scalr-Creds`). This set is skipped when migrating variable sets to Scalr.
+- `--credentials-set-name`: Name of the TFC variable set with the Scalr credentials (`SCALR_HOSTNAME`, `SCALR_TOKEN`) that the TFC runs of the migrator use (default: `Scalr-Creds`). The migrator creates it as a global set; an existing set of that name is reused, and when it is not global it is applied to each workspace a run needs it in. See [How sensitive environment variables are migrated](#how-sensitive-environment-variables-are-migrated). This set is skipped when migrating variable sets to Scalr.
 - `--workspaces-file`: File with the exact names of the workspaces to migrate, one per line (`#` starts a comment). Combined with `-w`, a workspace must match both. See [Migrating in waves](#migrating-in-waves)
 - `--team-map`: JSON file mapping TFC/E teams and access levels to Scalr teams and roles; when set, team access is migrated to Scalr access policies. See [Team access](#team-access)
 - `--team-access`: CSV or TSV file listing the team access to grant, instead of reading it from TFC/E. See [Team access](#team-access)
-- `--workspace-defaults`: JSON file of Scalr workspace settings TFC/E has no counterpart for (`type`, `ssh_key_id`, ...), applied to every workspace the run creates. See [Workspace defaults](#workspace-defaults)
+- `--workspace-defaults`: JSON file of Scalr workspace settings TFC/E has no counterpart for (such as `type` and `ssh_key_id`), applied to every workspace the run creates. See [Workspace defaults](#workspace-defaults)
 - `--skip-run-triggers`: Do not migrate TFC/E run triggers
 - `--layout`: `single` (default) writes the generated code to `main.tf`; `per-workspace` writes each workspace with its variables, access policies and run triggers to its own `ws_<name>.tf`
 - `--report-file`: Where to write the JSON report of the run (default: `generated-terraform/<environment>/reports/<mode>-<timestamp>.json`)
@@ -182,13 +189,13 @@ Read-only modes, which skip the post-migration steps:
 - `--dry-run`: Report what a migration with the same arguments would do, without changing anything in TFC/E or Scalr
 - `--verify`: Check workspaces migrated by earlier runs against TFC/E. `--verify-plan` also queues a plan-only run in each VCS-driven Scalr workspace (this creates runs)
 
-### Exit codes
+### Exit Codes
 
 - `0`: success
 - `1`: the run stopped (invalid input, API error), `--dry-run` found blockers, or `--verify` found mismatches
 - `2`: the migration completed but some workspaces failed; the report names them and the error. `migrate.sh` still runs the post-migration steps so that what was created is imported, then exits with `2`
 
-## Migrating in waves
+## Migrating in Waves
 
 Large organizations are easier to migrate in batches: a pilot of a few workspaces first, then larger groups as the process proves itself. Every step below reads and writes files, so a person, a CI pipeline or an AI agent can drive it and review it.
 
@@ -214,26 +221,26 @@ EOF
 ./migrate.sh --tfc-organization my-org --scalr-environment my-env --workspaces-file wave-1.txt --verify
 ```
 
-### What each step writes
+### What Each Step Writes
 
 - `migration-inventory/` (`--inventory`): `workspaces.csv`, `team-access.csv`, `state-consumers.csv`, `run-triggers.csv` (`.tsv` with `--inventory-format tsv`), `inventory.json`, and `team-map.example.json`, a skeleton of the team map listing every team and access level found. Keys of variables are listed, values never are.
   - `team-access` has empty `scalr_team` and `roles` columns: fill them in and pass the file back with `--team-access`.
   - `state-consumers` lists each producer with its VCS repository, working directory and `sharing_mode`, and each consumer with its own repository and working directory, which is where its `terraform_remote_state` or `tfe_outputs` code lives. A producer whose state is shared with the whole organization has `sharing_mode` `global` and one row with no consumer: TFC/E does not know who reads it, so those consumers have to be found in the code.
 - `generated-terraform/<environment>/reports/` (every other run): `plan-*.json` for `--dry-run`, `migration-*.json` for a migration, `verify-*.json` for `--verify`. One entry per workspace in scope with its status and, for a migration, what happened to its state, each variable key, provider configuration, agent pool, remote state consumers, access policies, run triggers and TFC/E lock. Values of variables and tokens are not written.
-- `generated-terraform/workspace-map.json`: TFC/E workspace → Scalr hostname, environment id and workspace id, merged across all runs and environments. It is how a wave finds the workspaces of earlier waves, and the reference for repointing `terraform_remote_state` and `tfe_outputs` readers at Scalr.
+- `generated-terraform/workspace-map.json`: TFC/E workspace → Scalr hostname, environment id and workspace id, merged across all runs and environments. It is how a wave finds the workspaces of earlier waves, and the reference for pointing `terraform_remote_state` and `tfe_outputs` readers at Scalr.
 
-### Dependencies between waves
+### Dependencies Between Waves
 
 Remote state consumers and run triggers often connect workspaces of different waves. The migrator handles both directions:
 
 - When a workspace is migrated, its consumers that are already in Scalr (this run or an earlier wave) are allowed to read its state, and the workspaces it consumes from earlier waves get it added as a consumer.
 - A run trigger is created as soon as both workspaces are in Scalr; until then it is reported as `pending`, and the run that migrates the other workspace creates it.
 
-The Scalr API cannot list run triggers, so a re-run recognizes a trigger it created by its `scalr_run_trigger` block in the generated code of the same environment.
+The Scalr API cannot list run triggers, so a rerun recognizes a trigger it created by its `scalr_run_trigger` block in the generated code of the same environment.
 
 Migrating a workspace locks it in TFC/E, so its TFC/E state stops changing. Consumers that still read it from TFC/E keep reading the last outputs until their `terraform_remote_state` (or `tfe_outputs`, which becomes Scalr's `scalr_outputs`) points at Scalr; plan the code change for the consumers together with the wave of the workspace they read from.
 
-## Team access
+## Team Access
 
 `--team-map FILE` migrates the TFC/E team access of each workspace to Scalr [access policies](https://docs.scalr.io/docs/identity-and-access-management). Nothing is guessed: every TFC/E team and access level must be mapped explicitly, and `--inventory` writes a skeleton with all of them.
 
@@ -271,9 +278,9 @@ A role or team can also be given by its Scalr id (`role-...`, `team-...`) instea
 
 The TFC/E token needs permission to read team access (an organization owner token, or one with "Manage Teams" / "Manage Workspaces"), unless `--team-access` is given.
 
-### Team access from a file
+### Team Access from a File
 
-`--team-access FILE` takes the team access to grant from a CSV or TSV file (by extension) instead of from TFC/E. It has the columns of the `team-access` table that `--inventory` writes, so the usual flow is to export it, review and edit it, and pass it back:
+`--team-access FILE` takes the team access to grant from a CSV or TSV file (by extension) instead of from TFC/E. It has the columns of the `team-access` table that `--inventory` writes. Export the table, edit it, and pass it back:
 
 | Column | |
 |---|---|
@@ -295,7 +302,7 @@ network-prod	platform-admins	write	role-t67mjtmauu7ve4s
 network-prod	app-team	read	reader
 ```
 
-## Workspace defaults
+## Workspace Defaults
 
 `--workspace-defaults FILE` sets Scalr workspace settings that TFC/E has no counterpart for on every workspace the run creates, both in Scalr and in the generated code. Workspaces that already exist in Scalr are not changed.
 
@@ -313,7 +320,7 @@ network-prod	app-team	read	reader
 
 Supported settings: `type` (`production`, `staging`, `testing`, `development`, `unmapped`), `ssh_key_id`, `auto_queue_runs`, `run_operation_timeout`, `force_latest_run`, `remote_backend` and `var_files`, named as the `scalr_workspace` resource names them. `overrides` apply to the workspaces matching `workspace` (a pattern, as `-w` takes), in order, so a later one wins. Keys starting with `_` are ignored. `--dry-run` reports the settings each workspace would get and blocks when an SSH key does not exist.
 
-## Migrating variable sets separately
+## Migrating Variable Sets Separately
 
 The migration is idempotent, so variable sets and workspaces can be migrated in separate runs:
 
@@ -331,14 +338,14 @@ In `--migrate-variable-sets-only` mode:
 - Non-global variable sets are linked only to workspaces that already exist in the destination Scalr environment (from a previous run). Workspaces that do not exist yet are reported, and the links are created on the run that migrates them.
 - The management environment/workspace and the generated Terraform code are still created, unless `--skip-post-migration` is set.
 
-## Creating provider configurations
+## Creating Provider Configurations
 
-`create-provider-configurations.sh` (`create_provider_configurations.py`) is an auxiliary script that creates the Scalr [provider configurations](https://docs.scalr.io/docs/provider-configurations) for the cloud accounts used by the TFC/E workspaces, so that `migrate.sh --pc-name` has something to attach. It calls only the TFC and Scalr REST APIs — no cloud provider API is involved.
+`create-provider-configurations.sh` (`create_provider_configurations.py`) is an auxiliary script that creates the Scalr [provider configurations](https://docs.scalr.io/docs/provider-configurations) for the cloud accounts used by the TFC/E workspaces, so that `migrate.sh` has something to link. It is [step 1 of 2](#migrating-provider-configurations-and-workspaces-is-a-two-step-job): `migrate.sh` (step 2) reads the map it writes. It calls only the TFC and Scalr REST APIs — no cloud provider API is involved.
 
 What it does:
 
 1. Lists the TFC/E workspaces of the organization (respecting `--tfc-project` and `-w/--workspaces`).
-2. Reads the environment variables of each workspace — its own, plus the variable sets TFC reports as applied to it (`GET /workspaces/:id/varsets`, which covers the global sets of the organization and the sets attached to the workspace's project; a `priority` set overrides the workspace's own variables) and recognizes the provider from them: `ARM_*` → `azurerm`, `AWS_*` → `aws`, `GOOGLE_*` → `google`. Each known variable maps to the equivalent Scalr provider configuration attribute, and the credentials type is derived from which variables exist (`client-secrets`, `access_keys`, `role_delegation`, `service-account-key`).
+2. Reads the environment variables of each workspace — its own, plus those of the variable sets TFC reports as applied to it (`GET /workspaces/:id/varsets`). This covers the global sets of the organization and the sets attached to the workspace's project. A `priority` set overrides the workspace's own variables. The provider is recognized from the variable names: `ARM_*` → `azurerm`, `AWS_*` → `aws`, `GOOGLE_*` → `google`. Each known variable maps to the equivalent Scalr provider configuration attribute, and the credentials type is derived from which variables exist (`client-secrets`, `access_keys`, `role_delegation`, `service-account-key`).
 3. Groups the workspaces by the cloud account they use — `ARM_SUBSCRIPTION_ID`, `GOOGLE_PROJECT`, `AWS_ACCOUNT_ID`/`AWS_ROLE_ARN`, or the variable given with `--key-variable` — so one provider configuration is created per account, not per workspace.
 4. Resolves the provider configuration name for each account from the parameters file (`--parameters-file`, default `provider-configuration.parameters.json`) or from `--name-template`.
 5. Creates the provider configurations that do not exist yet and writes a workspace → provider configuration map (`--map-file`, default `provider-configurations.map.json`).
@@ -352,27 +359,27 @@ What it does:
 
 Credentials are taken from `$SCALR_HOSTNAME`, `$SCALR_TOKEN`, `$TFC_HOSTNAME`, `$TFC_TOKEN` and `$TFC_ORGANIZATION` when the corresponding arguments are omitted, and from `~/.terraform.d/credentials.tfrc.json` like `migrate.sh` does.
 
-The script is idempotent: a provider configuration whose name already exists is reused and left untouched (`--update-existing` refreshes its credentials instead), so re-runs only create what is missing. `--dry-run` reports what a run would do without changing anything, and `--fail-on-unresolved` exits non-zero when some in-scope workspace could not be mapped.
+The script is idempotent: a provider configuration whose name already exists is reused and left untouched (`--update-existing` refreshes its credentials instead), so reruns only create what is missing. `--dry-run` reports what a run would do without changing anything, and `--fail-on-unresolved` exits nonzero when some in-scope workspace could not be mapped.
 
-### How sensitive credentials are migrated
+### How Sensitive Credentials Are Migrated
 
 TFC never returns the value of a sensitive variable through its API, and provider credentials are almost always sensitive — so a script running on your machine cannot read `ARM_CLIENT_SECRET`, `AWS_SECRET_ACCESS_KEY` or `GOOGLE_CREDENTIALS`. They are available in the environment of a TFC run, which is where the migrator already recovers sensitive shell variables, and the same mechanism is used here:
 
 1. The TFC variable set holding the Scalr credentials (`--credentials-set-name`, default `Scalr-Creds`) is created, so TFC runs can reach the Scalr API.
-2. The current configuration version of one workspace of the group is downloaded, and an `external` data source ([templates/export-provider-configuration.tf](templates/export-provider-configuration.tf)) plus the script it calls ([templates/migrate-provider-configuration.py](templates/migrate-provider-configuration.py)) are added to it.
+2. The current configuration version of one workspace of the group is downloaded, and an `external` data source ([`templates/export-provider-configuration.tf`](templates/export-provider-configuration.tf)) plus the script it calls ([`templates/migrate-provider-configuration.py`](templates/migrate-provider-configuration.py)) are added to it.
 3. A plan is started in that TFC workspace. While the plan runs, the script reads the provider credentials from the run environment, maps them to the Scalr attributes and creates the provider configuration through the Scalr API. The credentials never reach the machine running the migration, and the payload sent to TFC contains no secret.
 4. Scalr is then queried to confirm the provider configuration exists. The plan is speculative and its result does not matter — it may fail on the workspace's own configuration without affecting the migration.
 
 Consequences worth knowing:
 
-- One TFC run is started per cloud account that needs a sensitive value. Workspaces that share an account share the run, and cloud accounts that the parameters file maps to the same provider configuration name share it too: the name is written once per execution, and the other accounts reuse it (reported as `shared_with` in the map file). A provider configuration that already exists is never written again unless `--update-existing` is passed.
+- One TFC run is started per cloud account that needs a sensitive value. Workspaces that share an account share the run. Cloud accounts that the parameters file maps to the same provider configuration name share it too: the name is written once per execution. The other accounts reuse it and are reported as `shared_with` in the map file. A provider configuration that already exists is never written again unless `--update-existing` is passed.
 - No run is started when everything the provider needs is readable through the TFC API (for example a `google` workspace whose credentials are not marked sensitive), or when the provider configuration already exists. `--skip-remote-runs` disables the TFC runs entirely and only creates what can be created directly.
 - `terraform` (or `tofu`, via `--terraform-binary tofu`) must be installed locally, and the workspace must have a downloadable configuration version.
-- Workspaces authenticating with dynamic credentials (TFC's OIDC integration: `ARM_USE_OIDC`, `TFC_AWS_PROVIDER_AUTH`, `TFC_GCP_PROVIDER_AUTH`, ...) have no static credential to copy. They are reported and skipped; configure OIDC on the Scalr provider configuration instead.
+- Workspaces authenticating with dynamic credentials (TFC's OIDC integration: `ARM_USE_OIDC`, `TFC_AWS_PROVIDER_AUTH`, `TFC_GCP_PROVIDER_AUTH`, and others) have no static credential to copy. They are reported and skipped; configure OIDC on the Scalr provider configuration instead.
 
-### Parameters file
+### Parameters File
 
-See [provider-configuration.parameters.example.json](provider-configuration.parameters.example.json). The file maps a cloud account identifier to the name of the provider configuration to create; credentials do not belong in it, they come from TFC:
+See [`provider-configuration.parameters.example.json`](provider-configuration.parameters.example.json). The file maps a cloud account identifier to the name of the provider configuration to create; credentials do not belong in it, they come from TFC:
 
 ```json
 {
@@ -387,12 +394,12 @@ See [provider-configuration.parameters.example.json](provider-configuration.para
 
 - The identifier key may be `key`, `subscription_id`, `account_id` or `project`, and the name key `name` or `provider_configuration`. Identifiers are matched case-insensitively, `defaults` apply to every entry, and a plain JSON list of entries is also accepted.
 - An entry can declare several identifiers with `keys`, and can be matched by workspace instead with `workspaces`. Both help when TFC carries no account identifier of its own: AWS workspaces are identified by `AWS_ACCOUNT_ID`, `AWS_ROLE_ARN` or, failing those, `AWS_ACCESS_KEY_ID`. `${key}` resolves to whichever identifier was used.
-- For AWS, an entry keyed by the **account id** is matched during the TFC run: the in-run script calls `sts:GetCallerIdentity` with the credentials of the run to find out which account they belong to, and matches the parameters file on that. `GetCallerIdentity` requires no IAM permission, and the call is signed with SigV4 from the standard library, so no cloud SDK is added as a dependency. The account id then appears as `key` in the map file instead of the access key. With `--skip-remote-runs` there is no run, so an account-id-keyed entry cannot be matched.
+- For AWS, an entry keyed by the **account id** is matched during the TFC run. The in-run script calls `sts:GetCallerIdentity` with the credentials of the run to identify the account they belong to, and matches the parameters file on that. `GetCallerIdentity` requires no IAM permission, and the call is signed with SigV4 from the standard library, so no cloud SDK is added as a dependency. The account id then appears as `key` in the map file instead of the access key. With `--skip-remote-runs` there is no run, so an account-id-keyed entry cannot be matched.
 - `environments` accepts a list of Scalr environment names, or `["*"]` for a provider configuration shared with every environment of the account. `is_shared`, `export_shell_variables` and `is_custom` map to the API attributes of the same name.
 - Entries are applied in full whether they are matched locally or inside the TFC run, and what an entry declares wins over what the migrator infers from the TFC variables.
 - `environments` lists the Scalr environments that may use the provider configuration. Without it, and without `--scalr-environment`, the provider configuration reaches no environment until a migration links it to a workspace and grants its own environment access.
 
-### Environment access
+### Environment Access
 
 Provider configurations are created with **no environment access**: not shared, and granted to no environment. Access is added deliberately, one environment at a time, in one of three ways — the first two create the environment if it does not exist yet, so the order of the two scripts does not matter:
 
@@ -408,11 +415,11 @@ Provider configurations are created with **no environment access**: not shared, 
 The entry wins over the flag, and `"environments": ["*"]` asks for a shared provider configuration explicitly — available to every current and future environment of the account.
 
 The third way needs nothing at all: `migrate.sh` **grants its destination environment access** to every provider configuration it links to a workspace, when that provider configuration is not shared. So a provider configuration created with no access is not stranded — each migration adds the environment it needs, and nothing else. It also means a provider configuration created without `--scalr-environment` is unusable until a migration (or a Scalr user) grants it access, which is the point: nothing is reachable that nobody asked for.
-- `attributes` overrides or adds Scalr API attributes (`aws-account-type`, `azurerm-audience`, ...). Values support `${key}` (the account identifier) and `${env:VAR}` (an environment variable of the machine running the script), so a value that is not in TFC at all can still be supplied without writing it into the file.
+- `attributes` overrides or adds Scalr API attributes (such as `aws-account-type` and `azurerm-audience`). Values support `${key}` (the account identifier) and `${env:VAR}` (an environment variable of the machine running the script), so a value that is not in TFC at all can still be supplied without writing it into the file.
 - `--name-template`, e.g. `--name-template "{provider}-{key}"`, names the accounts the file does not cover and makes the file optional altogether.
 - Entries no workspace uses are ignored unless `--include-unused` is passed; creating those requires `provider_name` and `attributes` in the entry, since there is no TFC workspace to read from.
 
-### Recommended order
+### Recommended Order
 
 ```bash
 # 1. provider configurations for the cloud accounts the workspaces use, scoped to the destination environment
@@ -430,9 +437,9 @@ Step 2 reads `provider-configurations.map.json` from the working directory (or `
 
 `--skip-provider-credentials` then leaves the credentials themselves behind in TFC: the map records which TFC variables a provider configuration now holds, and those are not copied into Scalr as workspace variables or variable set variables. Without it the same credentials exist twice, once in the provider configuration and once as (sensitive) shell variables.
 
-Step 1 is idempotent and can be re-run: existing provider configurations are reused, and only what is missing is created. Step 2 also writes the provider configuration into the generated Terraform as `provider_configuration { id = ... }`, and grants the environment access to it when it is not shared.
+Step 1 is idempotent and can be rerun: existing provider configurations are reused, and only what is missing is created. Step 2 also writes the provider configuration into the generated Terraform as `provider_configuration { id = ... }`, and grants the environment access to it when it is not shared.
 
-### Using the map during migration
+### Using the Map During Migration
 
 The map file tells the migration loop which provider configuration belongs to each workspace:
 
@@ -508,13 +515,23 @@ The `apply` step asks for the usual interactive confirmation. When the migration
 
 To skip these automatic steps and run them manually, use the `--skip-post-migration` flag.
 
+## How Sensitive Environment Variables Are Migrated
+
+TFC never returns the value of a sensitive variable through its API. A sensitive shell (environment) variable is therefore read where it is available, inside a TFC run, and the migrator only creates the other ones directly (the run report lists the sensitive ones as `scheduled`):
+
+1. The current configuration version of the workspace is downloaded into `./terraform-cloud/<workspace id>/`, and the run is prepared in the workspace's working directory inside it. That directory is relative to the repository root, so a `/` at the start of the TFC setting is ignored.
+2. `terraform init` runs there; its output is in `terraform init.log` in that directory.
+3. A plan starts in the TFC workspace in the background (`terraform plan.log`). While it runs, [`templates/migrate-environment.py`](templates/migrate-environment.py) reads the sensitive variables from the run environment and creates them in Scalr through the API.
+
+The plan reaches Scalr with the credentials of the TFC variable set `--credentials-set-name` (default `Scalr-Creds`), so that set has to apply to the workspace. The migrator creates it as a global set. If a set with that name already exists but does not apply to the workspace, the migrator attaches it to the workspace before the run. If the set cannot be found, or lacks `SCALR_HOSTNAME` or `SCALR_TOKEN`, the sensitive variables are not migrated and the run report says why. The set is created with `priority`, so its values win over variables of the same name in the workspace. The Scalr hostname in it must be reachable from TFC's runners (or from the agents of an agent pool, when the workspace uses one).
+
 ## Limitations
 
 - By default, supports up to Terraform 1.5.7. If a higher version is used, the script will downgrade it to 1.5.7.
 - When `--use-opentofu` is enabled, workspaces with Terraform version >= 1.6.0 use OpenTofu (latest active version in Scalr, or the version from `--opentofu-version`) instead of downgrading. This requires Scalr to support OpenTofu.
 - State migration requires at least one state file in the source TFC/E workspace.
 - Sensitive terraform variables migration requires at least one plan file in the source TFC/E workspace.
-- Sensitive environment variables requires triggering of the remote run in a TFC/E workspace
+- Sensitive environment variables require a remote run in the TFC/E workspace. The workspace needs a downloadable configuration version, `terraform` must be installed locally, and the Scalr credentials variable set must apply to the workspace (see [How sensitive environment variables are migrated](#how-sensitive-environment-variables-are-migrated))
 - Migrating provider credentials with `create-provider-configurations.sh` needs a TFC run per cloud account whose
   credentials are sensitive, so the workspace must have a downloadable configuration version, and `terraform` (or
   `tofu`) must be installed locally. Workspaces authenticating with TFC's dynamic (OIDC) credentials have no static
@@ -538,6 +555,15 @@ To skip these automatic steps and run them manually, use the `--skip-post-migrat
    - Verify the VCS provider is correctly configured
    - Check if the workspace name is available
    - Ensure you have sufficient permissions
+
+4. If a workspace has no provider configuration in Scalr:
+   - `migrate.sh` only links provider configurations, it does not create them: run `create-provider-configurations.sh` first (see [the two steps](#migrating-provider-configurations-and-workspaces-is-a-two-step-job))
+   - Check the workspace's entry in `provider-configurations.map.json`: without a `provider_configuration` value, nothing is linked
+   - Rerunning `migrate.sh` for the workspace links a provider configuration added to the map since
+
+5. If sensitive shell variables are missing in Scalr:
+   - Read `terraform plan.log` in `./terraform-cloud/<workspace id>/<working directory>/`: the run prints `external_result` with the number of variables created and the error, if any
+   - Check that the TFC variable set `--credentials-set-name` exists and applies to the workspace, and that its `SCALR_HOSTNAME` is reachable from TFC
 
 ## Contributing
 
