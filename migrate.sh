@@ -380,6 +380,33 @@ if [ $MIGRATOR_EXIT_CODE -eq 0 ] || [ $MIGRATOR_EXIT_CODE -eq 2 ]; then
 
         $TF_CMD fmt -list=false
         $TF_CMD init
+
+        # Objects deleted and created again in Scalr outside the generated code: the state still
+        # points at the deleted ones, so drop them and let the import blocks take the current ones.
+        # State commands run locally, so the local binary may differ from the workspace's version.
+        if [ -f stale-state.txt ]; then
+            remaining=""
+            while IFS= read -r address || [ -n "$address" ]; do
+                address="${address%$'\r'}"
+                [ -z "$address" ] && continue
+                if [ -z "$($TF_CMD state list "$address" </dev/null 2>/dev/null)" ]; then
+                    continue
+                fi
+                echo "Removing replaced object '$address' from the state, it is imported again"
+                if ! $TF_CMD state rm -ignore-remote-version "$address" </dev/null; then
+                    remaining="$remaining$address"$'\n'
+                fi
+            done < stale-state.txt
+            if [ -n "$remaining" ]; then
+                # Kept for the next run: the apply would try to create these objects again.
+                printf '%s' "$remaining" > stale-state.txt
+                echo "Could not remove the replaced objects listed in $(pwd)/stale-state.txt from the state." >&2
+                echo "Remove them with '$TF_CMD state rm' and run '$TF_CMD apply' again." >&2
+                exit 1
+            fi
+            rm -f stale-state.txt
+        fi
+
         $TF_CMD apply "${APPLY_ARGS[@]}"
 
         echo "Post-migration steps completed successfully!"
