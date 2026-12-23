@@ -1,5 +1,7 @@
 # TFC to Scalr Migration Overview
 
+Scalr is a drop-in upgrade to Terraform Cloud.
+
 This script will migrate the following objects from TFC to Scalr in bulk:
 - Workspaces with all attributes
   - VCS settings and trigger patterns
