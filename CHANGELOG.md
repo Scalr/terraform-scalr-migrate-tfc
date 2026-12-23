@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- `--scalr-workspace-name`: set the name of the migrated workspace in Scalr. See [Renaming a workspace](README.md#renaming-a-workspace).
+
 ### Changed
 
 - README: migrating provider configurations and workspaces is now described as two steps. Run
@@ -12,6 +16,9 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- `migrate.sh` no longer prints the Scalr and TFC/E tokens to the console. Replace tokens that may have ended up in CI
+  or debug logs.
+- `--migrate-variable-sets-only` no longer crashes when it links a variable set to a workspace.
 - Provider configurations are now linked to workspaces that already exist in Scalr, not only to new ones.
 - Migration no longer hangs at `terraform init` in workspaces with many providers or modules.
 - Sensitive environment variables were silently skipped when the TFC variable set with the Scalr credentials was not

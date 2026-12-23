@@ -38,6 +38,8 @@ class MigratorArgs:
     skip_variable_sets: bool = False
     migrate_variable_sets_only: bool = False
     workspaces_file: Optional[str] = None
+    # Name in Scalr of the one workspace in scope, when it differs from the TFC/E one.
+    scalr_workspace_name: Optional[str] = None
     # Lower-cased workspace names read from --workspaces-file; None when no file is given.
     workspace_names: Optional[Set[str]] = None
     report_file: Optional[str] = None
@@ -88,6 +90,7 @@ class MigratorArgs:
             skip_variable_sets=args.skip_variable_sets,
             migrate_variable_sets_only=args.migrate_variable_sets_only,
             workspaces_file=args.workspaces_file,
+            scalr_workspace_name=(args.scalr_workspace_name or "").strip() or None,
             workspace_names=load_workspace_names(args.workspaces_file) if args.workspaces_file else None,
             report_file=args.report_file,
             inventory=args.inventory,

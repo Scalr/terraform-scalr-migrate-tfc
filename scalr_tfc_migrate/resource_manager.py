@@ -44,6 +44,8 @@ class ResourceManager:
         self.observed_ids: Dict[str, Tuple[str, Optional[str]]] = {}
         self._load_existing_data_sources()
         self._load_existing_resources()
+        # Address -> id of the objects earlier runs generated code for.
+        self.known_imports = self._read_imports(os.path.join(output_dir, "imports.tf"))
 
     def _read_main_tf(self) -> Optional[str]:
         """
@@ -109,8 +111,44 @@ class ResourceManager:
         # Check if resource already exists
         if self.has_resource(resource.resource_type, resource.name):
             return
+        if resource.id and self._is_managed_elsewhere(resource):
+            return
 
         self.resources.append(resource)
+
+    def _is_managed_elsewhere(self, resource: TerraformResource) -> bool:
+        """
+        Whether a block with another name already manages the object. Two blocks for one object break
+        it: removing either from the code deletes the object the other one still describes.
+        """
+        return any(
+            f"{existing.resource_type}.{existing.name}" != f"{resource.resource_type}.{resource.name}"
+            and existing.resource_type == resource.resource_type
+            and self.known_imports.get(f"{existing.resource_type}.{existing.name}") == resource.id
+            for existing in self.resources
+        )
+
+    def workspace_block_name(self, scalr_name: str, workspace_id: Optional[str] = None) -> str:
+        """
+        Name of a workspace in the generated code, which the names of its variables and links derive
+        from. It is the Scalr name at first, but a workspace renamed later keeps its block. A name
+        that the block of another workspace still has gets a suffix.
+        """
+        blocks = {resource.name: resource for resource in self.resources
+                  if resource.resource_type == "scalr_workspace"}
+        default = transform_name(scalr_name)
+        block = next((name for name in blocks if workspace_id
+                      and self.known_imports.get(f"scalr_workspace.{name}") == workspace_id), None)
+        if not block:
+            block = next((name for name, resource in blocks.items()
+                          if resource.attributes.get("name") == scalr_name), None)
+        if block:
+            return scalr_name if block == default else block[len("r_"):]
+
+        name, suffix = scalr_name, 2
+        while transform_name(name) in blocks:
+            name, suffix = f"{scalr_name}_{suffix}", suffix + 1
+        return name
 
     def observe_id(self, resource_type: str, name: str, resource_id: str,
                    previous_id: Optional[str] = None) -> None:

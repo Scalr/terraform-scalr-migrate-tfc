@@ -176,6 +176,7 @@ terraform login account.scalr.io
 - `--opentofu-version`: OpenTofu version to use when `--use-opentofu` is set (must be >= 1.6.0; default: latest active OpenTofu version in Scalr)
 - `--credentials-set-name`: Name of the TFC variable set with the Scalr credentials (`SCALR_HOSTNAME`, `SCALR_TOKEN`) that the TFC runs of the migrator use (default: `Scalr-Creds`). The migrator creates it as a global set; an existing set of that name is reused, and when it is not global it is applied to each workspace a run needs it in. See [How sensitive environment variables are migrated](#how-sensitive-environment-variables-are-migrated). This set is skipped when migrating variable sets to Scalr.
 - `--workspaces-file`: File with the exact names of the workspaces to migrate, one per line (`#` starts a comment). Combined with `-w`, a workspace must match both. See [Migrating in waves](#migrating-in-waves)
+- `--scalr-workspace-name`: Name of the migrated workspace in Scalr (default: the TFC/E workspace name). The run stops if `--workspaces` matches more than one workspace. See [Renaming a workspace](#renaming-a-workspace)
 - `--team-map`: JSON file mapping TFC/E teams and access levels to Scalr teams and roles; when set, team access is migrated to Scalr access policies. See [Team access](#team-access)
 - `--team-access`: CSV or TSV file listing the team access to grant, instead of reading it from TFC/E. See [Team access](#team-access)
 - `--workspace-defaults`: JSON file of Scalr workspace settings TFC/E has no counterpart for (such as `type` and `ssh_key_id`), applied to every workspace the run creates. See [Workspace defaults](#workspace-defaults)
@@ -194,6 +195,22 @@ Read-only modes, which skip the post-migration steps:
 - `0`: success
 - `1`: the run stopped (invalid input, API error), `--dry-run` found blockers, or `--verify` found mismatches
 - `2`: the migration completed but some workspaces failed; the report names them and the error. `migrate.sh` still runs the post-migration steps so that what was created is imported, then exits with `2`
+
+## Renaming a Workspace
+
+A migrated workspace keeps its TFC/E name by default. To give it another name in Scalr, migrate it on its own and pass the new name:
+
+```bash
+./migrate.sh --tfc-organization my-org --scalr-environment my-env \
+  --workspaces network-prod-us --scalr-workspace-name network
+```
+
+- If more than one workspace is in scope, the run stops before anything is created.
+- If the destination environment already has a workspace with the new name, it is reused, as it is without renaming. The run fails for the workspace when that Scalr workspace holds another migrated TFC/E workspace.
+- The new name is kept in `generated-terraform/workspace-map.json`, so later runs find the workspace without `--scalr-workspace-name`.
+- The option does not rename a workspace that is already migrated: the run fails for it. To rename it, change `name` in the generated code and apply. If you migrate it again after that, pass its new name with `--scalr-workspace-name` once.
+- The blocks and `ws_<name>.tf` files of the generated code are named after the Scalr workspace. They keep that name if you rename the workspace later.
+- Input files still refer to the TFC/E name: `--workspaces-file`, the provider configuration map, `--workspace-defaults` and `--team-access`.
 
 ## Migrating in Waves
 
@@ -227,7 +244,7 @@ EOF
   - `team-access` has empty `scalr_team` and `roles` columns: fill them in and pass the file back with `--team-access`.
   - `state-consumers` lists each producer with its VCS repository, working directory and `sharing_mode`, and each consumer with its own repository and working directory, which is where its `terraform_remote_state` or `tfe_outputs` code lives. A producer whose state is shared with the whole organization has `sharing_mode` `global` and one row with no consumer: TFC/E does not know who reads it, so those consumers have to be found in the code.
 - `generated-terraform/<environment>/reports/` (every other run): `plan-*.json` for `--dry-run`, `migration-*.json` for a migration, `verify-*.json` for `--verify`. One entry per workspace in scope with its status and, for a migration, what happened to its state, each variable key, provider configuration, agent pool, remote state consumers, access policies, run triggers and TFC/E lock. Values of variables and tokens are not written.
-- `generated-terraform/workspace-map.json`: TFC/E workspace → Scalr hostname, environment id and workspace id, merged across all runs and environments. It is how a wave finds the workspaces of earlier waves, and the reference for pointing `terraform_remote_state` and `tfe_outputs` readers at Scalr.
+- `generated-terraform/workspace-map.json`: TFC/E workspace → Scalr hostname, environment id, workspace name and id, merged across all runs and environments. It is how a wave finds the workspaces of earlier waves, and the reference for pointing `terraform_remote_state` and `tfe_outputs` readers at Scalr.
 
 ### Dependencies Between Waves
 

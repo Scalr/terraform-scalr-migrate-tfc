@@ -63,6 +63,7 @@ class MigrationPlanner:
             if not next_page:
                 break
         service.warn_unlisted_workspaces(seen_names)
+        service.check_rename_scope([tf_workspace["attributes"]["name"] for tf_workspace in tf_workspaces])
 
         if self.args.migrate_variable_sets_only:
             ConsoleOutput.info(f"{len(tf_workspaces)} workspace(s) in scope for variable sets only")
@@ -124,7 +125,8 @@ class MigrationPlanner:
         entry = self.report.begin_workspace(name, tf_workspace["id"])
         entry["status"] = run_report.STATUS_PLANNED
         try:
-            scalr_workspace = self.scalr.get_workspace(env["id"], name) if env else None
+            entry["scalr_name"] = self.service.scalr_workspace_name(tf_workspace)
+            scalr_workspace = self.service.find_scalr_workspace(env["id"], tf_workspace) if env else None
             entry["action"] = "reuse" if scalr_workspace else "create"
             entry["scalr_id"] = scalr_workspace["id"] if scalr_workspace else None
 

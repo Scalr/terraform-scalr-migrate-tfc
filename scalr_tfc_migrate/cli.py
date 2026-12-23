@@ -39,6 +39,9 @@ def main():
     parser.add_argument('--workspaces-file', type=str,
                         help='File with the exact names of the workspaces to migrate, one per line (a migration '
                              'wave). "#" starts a comment. Combined with --workspaces, a workspace must match both')
+    parser.add_argument('--scalr-workspace-name', type=str,
+                        help='Name of the migrated workspace in Scalr. Fails if --workspaces matches more than one '
+                             'workspace. Default: the TFC/E workspace name')
     parser.add_argument('--skip-backend-secrets', action='store_true',
                         help='Whether to create shell variables (`SCALR_` and `TFC_`) in Scalr.')
     parser.add_argument('--skip-tfc-lock', action='store_true', help='Whether to skip locking of TFC/E workspaces')
