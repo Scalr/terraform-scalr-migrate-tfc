@@ -55,6 +55,7 @@ class MigrationReport:
                 "status": STATUS_PENDING,
                 "error": None,
                 "scalr_id": None,
+                "scalr_name": None,
                 "created": False,
                 "terraform_version": None,
                 "state": None,

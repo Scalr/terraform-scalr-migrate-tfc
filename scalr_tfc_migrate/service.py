@@ -103,23 +103,86 @@ class MigrationService:
 
     def resolve_scalr_workspace(self, tfc_workspace_id: str) -> Tuple[str, str]:
         """
-        (Scalr workspace id, name) of a TFC workspace migrated by this run or by an earlier one,
-        according to the workspace map. Earlier runs matter when workspaces move in waves: a
+        (Scalr workspace id, name in the generated code) of a TFC workspace migrated by this run or by
+        an earlier one, according to the workspace map. Earlier runs matter when workspaces move in waves: a
         consumer or trigger migrated today may point at a workspace migrated last week.
         """
         mapped = self.workspaces_map.get(tfc_workspace_id)
         if mapped:
-            tf_workspace = self.tfc_workspaces_cache.get(tfc_workspace_id) or {}
-            name = (tf_workspace.get("attributes") or {}).get("name") or mapped.attributes.get("name")
-            return mapped.id, name
+            return mapped.id, mapped.owner
 
         entry = self.workspace_map.get_by_tfc_id(tfc_workspace_id)
         if entry:
-            return entry["scalr"]["workspace_id"], entry["scalr"]["workspace"]
+            return entry["scalr"]["workspace_id"], self.generated_name(entry)
 
         raise errors.MissingMappingError(
             f"The TFC workspace {tfc_workspace_id} has not been migrated to Scalr yet"
         )
+
+    def generated_name(self, entry: Dict) -> str:
+        """
+        Name of a workspace of the workspace map in the generated code. Scalr names are unique within
+        an environment only, so a workspace of another environment is prefixed with it when the name
+        may belong to a workspace of this one.
+        """
+        name = entry["scalr"]["workspace"]
+        if entry["scalr"]["hostname"] == self.args.scalr_hostname \
+                and entry["scalr"]["environment"] == self.args.scalr_environment:
+            return self.resource_manager.workspace_block_name(name, entry["scalr"]["workspace_id"])
+        if name != entry["tfc"]["workspace"] or self.resource_manager.has_resource("scalr_workspace", name):
+            return f"{entry['scalr']['environment']}_{name}"
+        return name
+
+    def scalr_workspace_name(self, tf_workspace: Dict) -> str:
+        """
+        Name of a TFC workspace in Scalr: --scalr-workspace-name, or the name an earlier run gave it
+        in this environment, so that a re-run without the option does not create a second workspace.
+        """
+        if self.args.scalr_workspace_name:
+            return self.args.scalr_workspace_name
+        previous = self.previous_migration(tf_workspace)
+        return previous["scalr"]["workspace"] if previous else tf_workspace["attributes"]["name"]
+
+    def previous_migration(self, tf_workspace: Dict) -> Optional[Dict]:
+        """Workspace map entry of a TFC workspace, if it was migrated into this run's environment."""
+        entry = self.workspace_map.get_by_tfc_id(tf_workspace["id"])
+        if entry and entry["scalr"]["hostname"] == self.args.scalr_hostname \
+                and entry["scalr"]["environment"] == self.args.scalr_environment:
+            return entry
+        return None
+
+    def find_scalr_workspace(self, env_id: str, tf_workspace: Dict) -> Optional[Dict]:
+        """
+        The Scalr workspace a TFC workspace migrates into, None when it has to be created. Names may
+        differ between TFC and Scalr, so refuse to write into the workspace of another TFC workspace
+        and to migrate the same one twice under two names.
+        """
+        tfc_name = tf_workspace["attributes"]["name"]
+        name = self.scalr_workspace_name(tf_workspace)
+        workspace = self.scalr.get_workspace(env_id, name)
+
+        if workspace:
+            # By name as well: a TFC workspace deleted and created again has a new id.
+            owners = [entry["tfc"]["workspace"] for entry in self.workspace_map.entries()
+                      if entry["scalr"]["workspace_id"] == workspace["id"] and entry["tfc"]["id"] != tf_workspace["id"]]
+            other = next((owner for owner in owners if owner != tfc_name), None)
+            if other:
+                raise InvalidInputError(
+                    f"Scalr workspace '{name}' already holds the migrated TFC/E workspace '{other}', "
+                    f"choose another name for '{tfc_name}' with --scalr-workspace-name"
+                )
+            return workspace
+
+        previous = self.previous_migration(tf_workspace)
+        existing = self.scalr.get_workspace_by_id(previous["scalr"]["workspace_id"]) if previous else None
+        if existing:
+            current_name = existing["attributes"]["name"]
+            raise InvalidInputError(
+                f"TFC/E workspace '{tfc_name}' is already migrated to the Scalr workspace '{current_name}' "
+                f"({existing['id']}), not '{name}'. Use --scalr-workspace-name '{current_name}' to keep migrating "
+                f"into it; the option does not rename an existing workspace"
+            )
+        return None
 
     def workspace_reference(self, workspace_name: str, scalr_workspace_id: str):
         """
@@ -163,7 +226,7 @@ class MigrationService:
                         "hostname": self.args.scalr_hostname,
                         "environment": self.env["attributes"]["name"],
                         "environment_id": self.env["id"],
-                        "workspace": name,
+                        "workspace": workspace.attributes["name"],
                         "workspace_id": workspace.id,
                     },
                 )
@@ -512,35 +575,45 @@ class MigrationService:
         attributes = tf_workspace["attributes"]
         """Get existing workspace or create a new one."""
         # First try to find existing workspace
-        workspace = self.scalr.get_workspace(env_id, attributes['name'])
+        if is_management_workspace:
+            scalr_name = attributes["name"]
+            workspace = self.scalr.get_workspace(env_id, scalr_name)
+        else:
+            scalr_name = self.scalr_workspace_name(tf_workspace)
+            if self.report.current is not None:
+                self.report.current["scalr_name"] = scalr_name
+            workspace = self.find_scalr_workspace(env_id, tf_workspace)
+        block_name = scalr_name if is_management_workspace else self.resource_manager.workspace_block_name(
+            scalr_name, workspace["id"] if workspace else None)
 
         if workspace is not None:
             if not is_management_workspace and isinstance(
-                    self.resource_manager.get_resource("scalr_workspace", attributes['name']), TerraformResource
+                    self.resource_manager.get_resource("scalr_workspace", block_name), TerraformResource
             ):
                 # Generated by an earlier run: if the workspace was created again since, the state
                 # of the generated code still points at the deleted one.
                 previous = self.workspace_map.get_by_tfc_id(tf_workspace["id"]) if tf_workspace.get("id") else None
                 self.resource_manager.observe_id(
-                    "scalr_workspace", attributes['name'], workspace["id"],
+                    "scalr_workspace", block_name, workspace["id"],
                     previous["scalr"]["workspace_id"] if previous else None,
                 )
             # Named after the workspace: the names of its variables in the generated code derive from
             # it, and the environment id gave every existing workspace of a wave the same names.
-            workspace_data = TerraformDataSource("scalr_workspace", attributes['name'], workspace['attributes'])
+            workspace_data = TerraformDataSource("scalr_workspace", block_name, workspace['attributes'])
             workspace_data.id = workspace["id"]
-            workspace_data.owner = attributes['name']
+            workspace_data.owner = block_name
             if tf_workspace.get("id"):
                 self.create_workspace_map(tf_workspace['id'], workspace_data)
             if not is_management_workspace:
-                pc_name = self.link_existing_workspace_provider_configuration(env_id, workspace)
+                pc_name = self.link_existing_workspace_provider_configuration(
+                    env_id, workspace, attributes["name"])
                 if self.report.current is not None:
                     self.report.current["scalr_id"] = workspace["id"]
                     if pc_name:
                         self.report.current["provider_configuration"] = pc_name
             return workspace_data
 
-        ConsoleOutput.info(f"Creating workspace '{attributes['name']}'...")
+        ConsoleOutput.info(f"Creating workspace '{scalr_name}'...")
 
         terraform_version = self.enforce_max_version(attributes.get("terraform-version", "1.6.0"), 'Workspace')
         # TFC returns null for these fields when the workspace inherits the value from
@@ -569,7 +642,7 @@ class MigrationService:
         working_directory = normalize_working_directory(attributes.get("working-directory"))
 
         workspace_attrs = {
-            "name": attributes["name"],
+            "name": scalr_name,
             "auto-apply": auto_apply,
             "operations": operations,
             "terraform-version": terraform_version,
@@ -641,7 +714,7 @@ class MigrationService:
 
         response = self.scalr.create_workspace(env_id, workspace_attrs, vcs_id, agent_pool_id)
 
-        ConsoleOutput.success(f"Created workspace '{attributes['name']}'")
+        ConsoleOutput.success(f"Created workspace '{scalr_name}'")
 
         ssh_key_id = defaults.get("ssh_key_id")
         if ssh_key_id:
@@ -663,7 +736,7 @@ class MigrationService:
 
         # Create Terraform resource
         resource_attributes = {
-            "name": attributes["name"],
+            "name": scalr_name,
             "auto_apply": auto_apply,
             "execution_mode": execution_mode,
             "terraform_version": terraform_version,
@@ -704,12 +777,12 @@ class MigrationService:
 
         workspace_resource = TerraformResource(
             "scalr_workspace",
-            attributes["name"],
+            block_name,
             resource_attributes
         )
 
         workspace_resource.id = response["data"]["id"]
-        workspace_resource.owner = attributes["name"]
+        workspace_resource.owner = block_name
         if tf_workspace.get('id'):
             self.create_workspace_map(tf_workspace['id'], workspace_resource)
 
@@ -729,13 +802,15 @@ class MigrationService:
 
         return workspace_resource
 
-    def link_existing_workspace_provider_configuration(self, env_id: str, workspace: Dict) -> Optional[str]:
+    def link_existing_workspace_provider_configuration(self, env_id: str, workspace: Dict,
+                                                       tfc_name: str) -> Optional[str]:
         """
         A workspace that already exists in Scalr is not created again, but the provider
-        configuration the map (or --pc-name) assigns to it still has to be linked.
+        configuration the map (or --pc-name) assigns to it still has to be linked. The map is keyed
+        by the TFC name.
         """
         name = workspace["attributes"]["name"]
-        pc_name = self.resolve_pc_name(name)
+        pc_name = self.resolve_pc_name(tfc_name)
         if not pc_name:
             return None
         configuration = self.get_provider_configuration(pc_name)
@@ -916,7 +991,10 @@ class MigrationService:
     def migrate_workspace(self, tf_workspace: Dict, env: Dict) -> bool:
         workspace_name = tf_workspace["attributes"]["name"]
         self.cache_tfc_workspace(tf_workspace)
-        ConsoleOutput.section(f"Migrating workspace '{workspace_name}' into '{env['attributes']['name']}'...")
+        scalr_name = self.scalr_workspace_name(tf_workspace)
+        renamed = f" as '{scalr_name}'" if scalr_name != workspace_name else ""
+        ConsoleOutput.section(
+            f"Migrating workspace '{workspace_name}' into '{env['attributes']['name']}'{renamed}...")
 
         workspace = self.create_workspace(env['id'], tf_workspace)
 
@@ -1014,7 +1092,7 @@ class MigrationService:
             env_name = self.args.scalr_environment
             self.tfc.lock_workspace(
                 tf_workspace["id"],
-                f"Workspace is migrated to the Scalr environment '{env_name}' with name '{workspace_name}'."
+                f"Workspace is migrated to the Scalr environment '{env_name}' with name '{scalr_name}'."
             )
             ConsoleOutput.success(f"Workspace '{workspace_name}' is locked")
             self.report.current["tfc_locked"] = True
@@ -1788,6 +1866,25 @@ class MigrationService:
             return False
         return matches_workspace_patterns(workspace_name, self.args.workspaces)
 
+    def check_rename_scope(self, names: List[str]) -> None:
+        """--scalr-workspace-name names one workspace, so only one may be in scope."""
+        if self.args.scalr_workspace_name and len(names) > 1:
+            raise InvalidInputError(
+                f"--scalr-workspace-name can be used with one workspace only, but {len(names)} are in scope: "
+                f"{', '.join(sorted(names))}. Narrow it down with --workspaces"
+            )
+
+    def list_workspace_names_in_scope(self) -> List[str]:
+        project_id = self.get_project_id()
+        names: List[str] = []
+        next_page = 1
+        while next_page:
+            response = self.tfc.get_workspaces(self.args.tfc_organization, next_page, project_id=project_id)
+            names.extend(tf_workspace["attributes"]["name"] for tf_workspace in response["data"]
+                         if self.should_migrate_workspace(tf_workspace["attributes"]["name"]))
+            next_page = response["meta"]["pagination"]["next-page"]
+        return names
+
     def warn_unlisted_workspaces(self, seen_names: Set[str]) -> None:
         """Names of the --workspaces-file that TFC did not list are typos, or outside --tfc-project."""
         if self.args.workspace_names is None:
@@ -1918,6 +2015,9 @@ class MigrationService:
 
     def migrate(self):
         ConsoleOutput.section("Preparing migration")
+        if self.args.scalr_workspace_name:
+            # Before anything is created in TFC/E or Scalr.
+            self.check_rename_scope(self.list_workspace_names_in_scope())
         self.init_backend_secrets()
         self.load_tofu()
 
@@ -2017,17 +2117,25 @@ class MigrationService:
 
                 scope_tfc_workspace_ids.add(tf_workspace["id"])
 
-                scalr_workspace = self.scalr.get_workspace(env["id"], workspace_name)
+                try:
+                    scalr_workspace = self.find_scalr_workspace(env["id"], tf_workspace)
+                except InvalidInputError as e:
+                    ConsoleOutput.warning(str(e))
+                    self.report.warnings.append(str(e))
+                    scalr_workspace = None
                 if not scalr_workspace:
                     missing_in_scalr.append(workspace_name)
                     continue
 
                 # Map the existing Scalr workspace without touching it, so variable sets
                 # can still be linked to workspaces migrated by a previous run.
+                scalr_name = self.scalr_workspace_name(tf_workspace)
+                block_name = self.resource_manager.workspace_block_name(scalr_name, scalr_workspace["id"])
                 workspace_data = TerraformDataSource(
-                    "scalr_workspace", workspace_name, scalr_workspace["attributes"]
+                    "scalr_workspace", block_name, scalr_workspace["attributes"]
                 )
                 workspace_data.id = scalr_workspace["id"]
+                workspace_data.owner = block_name
                 self.create_workspace_map(tf_workspace["id"], workspace_data)
 
             if not next_page:
@@ -2119,7 +2227,7 @@ class MigrationService:
         added to a workspace migrated in an earlier one.
         """
         try:
-            scalr_id, _ = self.resolve_scalr_workspace(tfc_id)
+            scalr_id, producer_name = self.resolve_scalr_workspace(tfc_id)
         except errors.MissingMappingError:
             # The workspace itself is not in Scalr yet; its consumers are set when it is migrated.
             return
@@ -2158,9 +2266,9 @@ class MigrationService:
             self.report.warn(f"Unable to update remote state consumers: {e}", entry)
             return
 
-        producer_reference = self.workspace_reference(workspace_name, scalr_id)
+        producer_reference = self.workspace_reference(producer_name, scalr_id)
         for consumer_id, consumer_name in zip(consumer_ids, consumer_names):
-            resource_name = f"{workspace_name}_{consumer_name}"
+            resource_name = f"{producer_name}_{consumer_name}"
             if self.resource_manager.has_resource("scalr_workspace_remote_state_consumer", resource_name):
                 continue
             consumer_resource = TerraformResource("scalr_workspace_remote_state_consumer", resource_name, {
@@ -2460,11 +2568,11 @@ class MigrationService:
             self.report.warn(message)
             return
 
-        reference = self.workspace_reference(workspace_name, workspace.id)
+        reference = self.workspace_reference(workspace.owner, workspace.id)
         for planned in planned_policies:
             self.ensure_access_policy(
                 planned, "workspaces", workspace.id, reference,
-                f"{workspace_name}_{planned['team'] or planned['tfc_team']}", workspace_name, self.report.current
+                f"{workspace.owner}_{planned['team'] or planned['tfc_team']}", workspace.owner, self.report.current
             )
 
     def migrate_project_team_access(self, env: Dict, project_id: Optional[str]) -> None:

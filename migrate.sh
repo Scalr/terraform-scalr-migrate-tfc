@@ -158,6 +158,7 @@ show_help() {
     echo "  --skip-provider-credentials       Do not migrate variables a provider configuration already holds"
     echo "  --workspaces PATTERN              Workspaces to migrate (default: all)"
     echo "  --workspaces-file FILE            File with the exact names of the workspaces to migrate, one per line"
+    echo "  --scalr-workspace-name NAME       Name of the migrated workspace in Scalr (default: the TFC/E workspace name)"
     echo "  --skip-backend-secrets            Skip creating shell variables in Scalr"
     echo "  --skip-tfc-lock                   Skip locking of the TFC/E workspaces after migration"
     echo "  --skip-post-migration             Skip post-migration Terraform steps (fmt, init, apply)"
@@ -220,7 +221,7 @@ while [[ $# -gt 0 ]]; do
             shift
             ;;
         # Handle space-separated format
-        --scalr-hostname|--scalr-token|--scalr-environment|--tfc-hostname|--tfc-token|--tfc-organization|--tfc-project|--vcs-name|--pc-name|--pc-map|--workspaces|--management-env-name|--management-workspace-name|--skip-variables|--agent-pool-name|--opentofu-version|--credentials-set-name|--workspaces-file|--report-file|--inventory-dir|--inventory-format|--team-map|--team-access|--workspace-defaults|--layout)
+        --scalr-hostname|--scalr-token|--scalr-environment|--tfc-hostname|--tfc-token|--tfc-organization|--tfc-project|--vcs-name|--pc-name|--pc-map|--workspaces|--management-env-name|--management-workspace-name|--skip-variables|--agent-pool-name|--opentofu-version|--credentials-set-name|--workspaces-file|--scalr-workspace-name|--report-file|--inventory-dir|--inventory-format|--team-map|--team-access|--workspace-defaults|--layout)
             param="${1#--}"  # Remove leading --
             env_var=$(echo "$param" | tr '[:lower:]' '[:upper:]' | tr '-' '_')
             case $1 in
@@ -233,7 +234,10 @@ while [[ $# -gt 0 ]]; do
                 --credentials-set-name) env_var="SCALR_CREDENTIALS_SET_NAME" ;;
             esac
             export "$env_var"="$2"
-            echo "DEBUG: Setting $env_var=$2"
+            case $env_var in
+                *_TOKEN) echo "DEBUG: Setting $env_var=***" ;;
+                *) echo "DEBUG: Setting $env_var=$2" ;;
+            esac
             shift 2
             ;;
         # Handle short options with space
@@ -327,6 +331,7 @@ CMD="$CMD --tfc-organization \"$TFC_ORGANIZATION\""
 [ "$MIGRATE_VARIABLE_SETS_ONLY" = true ] && CMD="$CMD --migrate-variable-sets-only"
 [ "$SKIP_PROVIDER_CREDENTIALS" = true ] && CMD="$CMD --skip-provider-credentials"
 [ -n "$WORKSPACES_FILE" ] && CMD="$CMD --workspaces-file \"$WORKSPACES_FILE\""
+[ -n "$SCALR_WORKSPACE_NAME" ] && CMD="$CMD --scalr-workspace-name \"$SCALR_WORKSPACE_NAME\""
 [ -n "$REPORT_FILE" ] && CMD="$CMD --report-file \"$REPORT_FILE\""
 [ -n "$INVENTORY_DIR" ] && CMD="$CMD --inventory-dir \"$INVENTORY_DIR\""
 [ -n "$INVENTORY_FORMAT" ] && CMD="$CMD --inventory-format \"$INVENTORY_FORMAT\""
