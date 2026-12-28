@@ -210,7 +210,7 @@ class ResourceManager:
             file_name = "main.tf"
             if self.layout == LAYOUT_PER_WORKSPACE and resource.owner and isinstance(resource, TerraformResource):
                 file_name = self.workspace_file_name(resource.owner)
-            files.setdefault(file_name, []).append(resource.to_hcl().replace("'", '"'))
+            files.setdefault(file_name, []).append(resource.to_hcl())
 
         files.setdefault("main.tf", [])
         for file_name, blocks in files.items():
