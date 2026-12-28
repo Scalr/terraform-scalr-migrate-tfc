@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 import traceback
 from datetime import datetime
 from typing import Dict, List, Optional, Set, Tuple
@@ -17,7 +18,12 @@ from packaging import version
 from scalr_tfc_migrate.args import MigratorArgs
 from scalr_tfc_migrate.clients import ScalrClient, TFCClient, normalize_working_directory
 from scalr_tfc_migrate.console import ConsoleOutput
-from scalr_tfc_migrate.constants import DEFAULT_PC_MAP_FILE, EXIT_PARTIAL_FAILURE, MAX_TERRAFORM_VERSION
+from scalr_tfc_migrate.constants import (
+    BACKGROUND_JOBS_TIMEOUT,
+    DEFAULT_PC_MAP_FILE,
+    EXIT_PARTIAL_FAILURE,
+    MAX_TERRAFORM_VERSION,
+)
 from scalr_tfc_migrate import errors, report as run_report
 from scalr_tfc_migrate.report import MigrationReport, WorkspaceMap
 from scalr_tfc_migrate.errors import InvalidInputError
@@ -86,6 +92,7 @@ class MigrationService:
         self.scalr_role_ids: Dict[str, Optional[str]] = {}  # Scalr role name -> id
         self.scalr_var_set_names: Dict[str, str] = {}  # Scalr variable set id -> name, for generated code
         self.workspace_defaults: WorkspaceDefaults = WorkspaceDefaults(args.workspace_defaults_file)
+        self.background_jobs: List[Tuple[subprocess.Popen, str]] = []  # (process, log file)
 
         self.load_account_id()
         self.load_provider_configuration_map()
@@ -1182,6 +1189,12 @@ class MigrationService:
             f"Starting a background job `{operation}` in TFC to finish sensitive environment variables migration...")
         log_file = os.path.join(working_directory, f"{operation}.log")
 
+        # start_new_session has no effect on Windows. Without a console of its own the child would share
+        # the one of this script, where a console interrupt reaches every process, the apply included.
+        creation_flags = 0
+        if sys.platform == "win32":
+            creation_flags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
+
         # Open log file directly for the child; no shell redirection needed.
         log_fd = open(log_file, "w")
 
@@ -1192,15 +1205,45 @@ class MigrationService:
             stderr=subprocess.STDOUT,
             stdin=subprocess.DEVNULL,
             start_new_session=True,
+            creationflags=creation_flags,
             env=self.terraform_env(),
             text=True,
         )
+        self.background_jobs.append((proc, log_file))
 
         # Close in parent, child keeps the fd.
         log_fd.close()
 
         ConsoleOutput.info(f"{operation} detached → {log_file} to track plan progress (pid={proc.pid})")
         return log_file
+
+    def wait_for_background_jobs(self, timeout: float = BACKGROUND_JOBS_TIMEOUT) -> None:
+        """
+        Wait for the background plans, so that none of them runs or ends during the post-migration
+        apply. A plan that is still running at the timeout is left running.
+        """
+        if not self.background_jobs:
+            return
+
+        ConsoleOutput.info(
+            f"Waiting for {len(self.background_jobs)} background job(s) to finish before the post-migration steps "
+            f"(up to {timeout / 60:.0f} minutes)...")
+        deadline = time.monotonic() + timeout
+        for proc, log_file in self.background_jobs:
+            try:
+                return_code = proc.wait(timeout=max(0, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                message = (f"The background job is still running, sensitive environment variables may not be in Scalr "
+                           f"yet (log: {log_file})")
+            else:
+                if return_code == 0:
+                    ConsoleOutput.info(f"Background job finished (log: {log_file})")
+                    continue
+                message = (f"The background job failed with exit code {return_code}, sensitive environment variables "
+                           f"may be missing in Scalr (log: {log_file})")
+            ConsoleOutput.warning(message)
+            self.report.warn(message)
+        self.background_jobs = []
 
     def migrate_sensitive_environment_variables(
             self,
@@ -2089,6 +2132,9 @@ class MigrationService:
         # Check and update Terraform credentials
         self.check_and_update_credentials()
         ConsoleOutput.info("Credentials have been automatically configured in ~/.terraform.d/credentials.tfrc.json")
+
+        if not self.args.skip_post_migration:
+            self.wait_for_background_jobs()
 
     def collect_variable_set_scope(self, env: Dict, project_id: Optional[str]) -> Set[str]:
         """
